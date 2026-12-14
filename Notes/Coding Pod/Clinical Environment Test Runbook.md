@@ -1,5 +1,5 @@
 ---
-updated: 2026-09-03
+updated: 2026-12-14
 tags: [runbook, coding-pod]
 ---
 # Test a PR on the `clinical` Environment
@@ -27,6 +27,35 @@ Environment coordinates: Temporal namespace `qh-platform-clinical.qyfc8` · MVP 
 deployments `temporal-workers-high`/`-low`).
 
 ---
+
+## ⚠️ Access changed after INC-1058 (2026-12) — read before Parts 1–3
+
+The post-incident lockdown changed how you get into clinical. Several older steps below no longer work as written.
+
+| Need | How now | Old way (dead) |
+|---|---|---|
+| Deploy code | Fleet / GitOps: CI builds clinical images **from `release` only**. A merged PR reaches clinical with the next `release` deploy | `deploy/clinical/*` pointer + `gh workflow run` (not wired in CI anymore) |
+| `kubectl` / Temporal workers | **Not available.** The Tailscale policy doesn't grant our accounts the clinical subnet (router pings, API times out) | `get-credentials --internal-ip` |
+| MVP DB (`qhai-com-mvp` / `qh_mvp_db`) | **PAM grant → Cloud SQL Studio** (browser, IAM auth) | port-forward `mvp-cloudsqlproxy` + `mvp-db` secret |
+| Drop-bucket write | **DevOps intake ticket** ([portal](https://qualifiedhealth.atlassian.net/servicedesk/customer/portal/36)): Storage Object Creator on `gs://qhai-com-clinical-composer-data-files/<workflow_dir>/`, time-boxed | personal `objects.create` (removed) |
+
+### PAM grant for the DB
+
+- Entitlement: **`qhai-com-clinical-db-readwrite`**. It covers the org's Cloud SQL instances, including `qhai-com-mvp`, and is enough for both reading and writing.
+  - Not `qhai-com-clinical-sandbox-upload-writeonly`: that one only covers `gs://qhai-com-clinical-sandbox-upload`, not the composer drop bucket.
+- Request it: [PAM → My entitlements](https://console.cloud.google.com/iam-admin/pam/entitlements/my?project=qh-clinical) → Request grant → up to 4h. Every request is posted to `#security-gcp-pam`.
+- Check it's active:
+  ```bash
+  gcloud pam grants search --entitlement=qhai-com-clinical-db-readwrite \
+    --caller-relationship=had-created --location=global --project=qh-clinical
+  ```
+  - Look for a row with state `ACTIVE`.
+  - You can't list entitlements yourself (`privilegedaccessmanager.entitlements.list` is denied). Find the names in the console.
+- Run SQL in [Cloud SQL Studio](https://console.cloud.google.com/sql/instances/qhai-com-mvp/studio?project=qh-clinical): database `qh_mvp_db`, IAM auth.
+  - Nothing runs SQL from the laptop. The instance has a private IP only (10.85.0.2), and the API path fails:
+    `gcloud sql instances execute-sql` → `HTTP 400: The instance doesn't allow using ExecuteSql` (Data API is off; turning it on is an infra change, not ours).
+- Checking results needs only this same grant: a read of `workflows.workflow_run`, projecting sub-paths only, never `result_json` whole.
+  - Without kubectl or Temporal access, a failed DAG run is invisible, because it writes nothing to Postgres.
 
 ## Part 1 — Deploy the PR to clinical
 
@@ -306,6 +335,50 @@ rollback SHA if you're done testing. Consider a follow-up note in
 | Test round 1 | `QEU-342-inputs-cctest-20260723.csv` — 2 RCA repro encounters (dupe dropped from source 3-row extract): `959527231` (Alan Thompson, MRN `E1301961048`), `963676781` (Julia Steuber, MRN `E130515570`) — both `is_new_patient=New`, suffix `-cctest-20260723` |
 | Test round 2 | `QEU-342-inputs-cctest-20260723-2.csv` — same 2 encounters, fresh suffix `-cctest-20260723-2` (re-test after round-2 deploy) |
 | Test round 3 (broader regression) | `v1_benchmark-cctest-20260723.csv` — 5 encounters hand-picked from the `coding-ai-harness` `v1_benchmark` eval dataset (real Mercy-prod-pulled benchmark w/ auditor GT), covering New @ 15/30/45 documented min + Established @ 10/40 documented min; columns blank-filled from the harness's 32-col eval schema up to the locked 47-col production schema; suffix `-benchtest-20260723` |
+
+---
+
+## Worked example — QHE-4985 / PR #7431 (ED model config, gpt-5.5 → gpt-5.4 fallback), 2026-12
+
+| Step | Value |
+|---|---|
+| Code | #7431 merged 2026-12-11 (`492facabe1`). It's in clinical through the `release` deploy on 12-11 20:39Z (`ef4dfe91c2`), so no pointer deploy was needed |
+| Composers | `ed-coding` (legacy) and `rcm-ed-coding` (decoupled) |
+| PAM grant | `qhai-com-clinical-db-readwrite`, grant `c67cfd28-4b48-4b0e-a8a4-9949f483baba`, ACTIVE from 2026-12-14 21:00Z, 4h |
+| Bucket write | DevOps ticket (pending) |
+
+**Config update (Cloud SQL Studio):**
+
+1. Check who you're connected as, then back up the current config. Expect `qh_mvp_db`, your IAM user, `pg_is_in_recovery=false`, and no `models` key yet:
+   ```sql
+   SELECT current_database(), current_user, pg_is_in_recovery();
+   SELECT workflow_code, temporal_config FROM workflows.composer_metadata
+   WHERE workflow_code IN ('ed-coding','rcm-ed-coding');
+   ```
+2. Set the models. Expect 2 rows. The values match the code defaults in `ED_MODEL_DEFAULTS`, so behaviour doesn't change; the point is to make the config explicit:
+   ```sql
+   UPDATE workflows.composer_metadata
+   SET temporal_config = temporal_config || '{"models": {"gpt": {
+         "deployment": "gpt-5.5", "env": "AZURE_GPT_55_OPENAI", "timeout_s": 660,
+         "fallback": {"deployment": "gpt-5.4", "env": "AZURE_GPT_54_OPENAI", "timeout_s": 600}
+       }}}'::jsonb
+   WHERE workflow_code IN ('ed-coding','rcm-ed-coding')
+   RETURNING workflow_code, temporal_config->'models';
+   ```
+3. Rollback:
+   ```sql
+   UPDATE workflows.composer_metadata SET temporal_config = temporal_config - 'models'
+   WHERE workflow_code IN ('ed-coding','rcm-ed-coding') RETURNING workflow_code;
+   ```
+
+- Status: grant active. Steps 1–2 haven't been run in Studio yet; record the result here once they are.
+- Next steps:
+  1. Bucket ticket.
+  2. Drop the cases with fresh suffixes:
+     - A: default.
+     - B: primary deployment not found → fallback.
+     - E: rollback config (gpt-5.4, fallback null).
+  3. Check `fallback_used` / `fallback_reason` / `fallback_from` in `workflow_run`.
 
 ---
 
