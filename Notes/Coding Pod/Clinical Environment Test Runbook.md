@@ -384,6 +384,25 @@ rollback SHA if you're done testing. Consider a follow-up note in
      - E: rollback config (gpt-5.4, fallback null).
   3. Check `fallback_used` / `fallback_reason` / `fallback_from` in `workflow_run`.
 
+### Load test (2026-12-15) and config alignment with prod
+
+- **Load test:** 1250 encounters dropped into `rcm-ed-coding/` at 20:47:37Z, tag `LD1215`.
+  - All 1250 done in 31 min, 0 lost.
+  - gpt-5.5 hit its Azure TPM limit at peak, so 366 encounters (29.3%) fell back to gpt-5.4 (`rate_limited`).
+  - Report: Notion → Coding Reports, "ED Coding — Clinical load test, 1250 encounters".
+  - Logs are readable from the laptop: `gcloud logging read … --project=qh-clinical` covers the worker `k8s_container` logs. Script: `loadtest_checkpoint.py` in the experiment dir.
+- **`workflows.composer_metadata` for `rcm-ed-coding`, prod (Mercy `mercy-stlouis-mvp`) vs clinical:**
+
+  | | Prod | Clinical before | Clinical after (2026-12-15) |
+  |---|---|---|---|
+  | `batch_size` | 20 | 6 | **20** |
+  | `rank` | 1 | 20 | 20 (left as is) |
+
+  - Rollback: `UPDATE workflows.composer_metadata SET batch_size = 6 WHERE workflow_code = 'rcm-ed-coding';`
+  - `batch_size` / `rank` feed the legacy scheduler (`inputs.py` `next_batch()`): the lowest rank with READY inputs dispatches up to `batch_size` per tick. They probably don't affect the `rcm-ed-coding` drain or execute-workflow path.
+- **Databricks drain for `rcm-ed-coding`:** prod (from logs) runs every 18 min with `limit`=25, `max_iterations`=12 and `poll_interval_seconds`=60, i.e. ≤25 encounters per min. Clinical has **no** drain schedule, only manual runs. Matching it needs a Temporal schedule, which we have no access to.
+- **Prod DB access:** PAM `mercy-stlouis-prod-db-readwrite` → Cloud SQL Studio on `mercy-stlouis-mvp` (not `mercy-stlouis`), database `qh_mvp_db`, IAM auth. Only run `SELECT`.
+
 ---
 
 ## Gotchas (all parts)
