@@ -54,6 +54,10 @@ The post-incident lockdown changed how you get into clinical. Several older step
 - Run SQL in [Cloud SQL Studio](https://console.cloud.google.com/sql/instances/qhai-com-mvp/studio?project=qh-clinical): database `qh_mvp_db`, IAM auth.
   - Nothing runs SQL from the laptop. The instance has a private IP only (10.85.0.2), and the API path fails:
     `gcloud sql instances execute-sql` → `HTTP 400: The instance doesn't allow using ExecuteSql` (Data API is off; turning it on is an infra change, not ours).
+- **Drop-bucket upload under a folder-scoped DevOps grant** (DOPS-112, 2026-12-15):
+  - Give `gcloud storage cp` the **full object path**: `gs://…/ed-coding/<file>.csv`.
+  - With only the folder as the destination (`gs://…/ed-coding/`), `cp` first lists the bucket and fails with `storage.objects.list denied`, even though you're allowed to upload.
+  - `gcloud storage ls` on the folder fails the same way. Check the upload landed with `gcloud storage objects describe <full path>` instead.
 - Checking results needs only this same grant: a read of `workflows.workflow_run`, projecting sub-paths only, never `result_json` whole.
   - Without kubectl or Temporal access, a failed DAG run is invisible, because it writes nothing to Postgres.
 
